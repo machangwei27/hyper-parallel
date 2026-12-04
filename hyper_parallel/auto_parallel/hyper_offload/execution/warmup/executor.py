@@ -29,6 +29,7 @@ import logging
 from typing import Any, Callable
 
 import torch
+from torch.utils._python_dispatch import _disable_current_modes
 from torch.utils._pytree import tree_flatten
 
 from hyper_parallel.auto_parallel.hyper_offload.execution.base import BaseExecutor
@@ -86,10 +87,13 @@ class WarmupExecutor(BaseExecutor):
         # temporaries before considering live activations for host offload.
         for sid, shadows in tuple(self._alive_shadows.items()):
             if not shadows and sid not in protected_sids:
+                # Claim retirement before backend calls can re-enter dispatch.
+                # A stale snapshot must not release an already-retired SID.
+                if self._alive_shadows.pop(sid, None) is None:
+                    continue
+                self._sid_produced_at_op.pop(sid, None)
                 self.residency_manager.release_device(sid)
                 self.residency_manager.release_host(sid)
-                del self._alive_shadows[sid]
-                self._sid_produced_at_op.pop(sid, None)
         while self.residency_manager.resident_bytes > self._memory_limit_bytes:
             # Greedy: evict oldest first; within the same op, evict largest first.
             victim_sid: int | None = None
@@ -121,23 +125,31 @@ class WarmupExecutor(BaseExecutor):
     # Lifecycle hooks
     # ------------------------------------------------------------------
 
+    @_disable_current_modes()
     def on_op_begin(self, func, args, kwargs) -> None:
         """Before op: enforce memory budget and fault inputs back to device."""
+        self.op_idx = self._sequence_counter
         super().on_op_begin(func, args, kwargs)
+        self._sequence_counter = self.op_idx
 
         protected_sids: set[int] = set()
         for t in iter_tensors((args, kwargs)):
             if (sid := self._tracker.get_activation_sid(t)) is not None:
                 protected_sids.add(sid)
+        protected_sids.update(sid for sid, count in self._input_leases.items() if count)
         self._enforce_budget(protected_sids)
 
-        self._input_bindings = {
+        self._thread_state.input_bindings = {
             index: value.storage_id
             for index, value in enumerate(self._last_flat_inputs[0])
             if isinstance(value, ShadowTensor)
         }
+        self._thread_state.current_lane = self.execution_lane()
+        self._ops.append(None)
+        self._guide.append(None)
         self._timer.start()
 
+    @_disable_current_modes()
     def on_op_end(self, result) -> Any:
         """After op: record trace, residency metadata, and return shadowed result."""
         op_duration_ms = self._timer.stop()
@@ -189,11 +201,16 @@ class WarmupExecutor(BaseExecutor):
             name=func.__name__,
             output_leaf_count=len(leaves),
             output_bindings=output_bindings,
-            input_bindings=self._input_bindings,
+            input_bindings=self._thread_state.input_bindings,
+            execution_lane=self._thread_state.current_lane,
+            output_metadata=tuple(
+                (tuple(value.shape), tuple(value.stride()), value.storage_offset(), value.dtype, value.device)
+                if isinstance(value, torch.Tensor) else None for value in leaves
+            ),
         )
 
-        self._ops.append(op)
-        self._guide.append(guide)
+        self._ops[self.op_idx] = op
+        self._guide[self.op_idx] = guide
 
         return self.apply_shadows(result, output_bindings, flattened=(leaves, output_spec))
 
@@ -242,6 +259,7 @@ class WarmupExecutor(BaseExecutor):
     def reset(self) -> None:
         """Reset."""
         self._sid_produced_at_op.clear()
+        self._timer.reset()
         self._ops = []
         self._guide = []
         self._input_bindings = {}

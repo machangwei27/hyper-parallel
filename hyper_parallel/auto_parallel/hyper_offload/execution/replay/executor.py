@@ -26,6 +26,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+from torch.utils._python_dispatch import _disable_current_modes
 from torch.utils._pytree import tree_flatten
 
 from hyper_parallel.auto_parallel.hyper_offload.execution.base import BaseExecutor
@@ -183,6 +184,15 @@ class ReplayExecutor(BaseExecutor):
             and not func.__name__.startswith("framework_read:")
         ):
             if func.__name__ != self._guide[index].name:
+                # Scope imports the execution package during initialization.
+                from hyper_parallel.auto_parallel.hyper_offload.api.scope import (  # pylint: disable=import-outside-toplevel
+                    has_managed_inputs, inside_fsdp_runtime,
+                )
+                # Framework buffers can be initialized on the first pass and
+                # accumulated on later passes. Native-only framework work has
+                # no activation ownership and must not consume a model record.
+                if not has_managed_inputs(args, kwargs) and inside_fsdp_runtime():
+                    return func(*args, **kwargs)
                 raise RuntimeError(
                     f"replay operator differs at op={index}: expected={self._guide[index].name}, actual={func.__name__}"
                 )
@@ -223,6 +233,7 @@ class ReplayExecutor(BaseExecutor):
     # Lifecycle hooks
     # ------------------------------------------------------------------
 
+    @_disable_current_modes()
     def on_op_begin(self, func, args, kwargs) -> None:
         """Before op: execute pre-actions."""
         super().on_op_begin(func, args, kwargs)
@@ -272,6 +283,7 @@ class ReplayExecutor(BaseExecutor):
             else:
                 raise RuntimeError(f"unsupported pre action {action} at op={self.op_idx}")
 
+    @_disable_current_modes()
     def on_op_end(self, result) -> Any:
         """After op: validate output structure, shadow outputs, then execute post-actions.
 

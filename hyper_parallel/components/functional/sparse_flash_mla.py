@@ -22,6 +22,7 @@ from itertools import accumulate
 from typing import Any, Callable
 
 import torch
+from torch.utils._python_dispatch import _disable_current_modes
 
 
 def pack_ranges(tensor: torch.Tensor, ranges: tuple[tuple[int, int], ...]) -> torch.Tensor:
@@ -112,6 +113,7 @@ def csa_tnd_plan(segments: tuple, ratio: int, has_keys: bool = True) -> CSATNDPl
 
 @lru_cache(maxsize=128)
 @torch.inference_mode(False)
+@_disable_current_modes()
 def _device_lengths(plan: CSATNDPlan, device: torch.device) -> tuple:
     """Cache by the complete document partition, not merely by total Q/K sizes."""
     cu_q = torch.tensor((0, *accumulate(plan.q_lengths)), device=device, dtype=torch.int32)
@@ -164,6 +166,7 @@ def supports_fused_attention_inputs(query: torch.Tensor, ratio: int, window: int
 
 @lru_cache(maxsize=128)
 @torch.inference_mode(False)
+@_disable_current_modes()
 def _attention_metadata(
         device: torch.device, batch: int, length: int, heads: int, dim: int,
         raw_length: int, main_length: int, topk: int, ratio: int, residual: int, window: int,
@@ -280,6 +283,7 @@ def _bsnd_sparse_flash_mla(
 
 @lru_cache(maxsize=128)
 @torch.inference_mode(False)
+@_disable_current_modes()
 def _tnd_attention_metadata(plan, device, heads, dim, raw_ranges, ratio, window, has_keys, topk):
     """Describe independent raw and compressed coordinate systems to SMLA."""
     cu_q, cu_k, residuals, _ = plan.lengths(device)

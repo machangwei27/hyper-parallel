@@ -20,6 +20,7 @@ from functools import lru_cache
 from typing import Any, Callable
 
 import torch
+from torch.utils._python_dispatch import _disable_current_modes
 
 from hyper_parallel.components.functional.lightning_indexer import validate_indexer_tensors
 from hyper_parallel.components.functional.sparse_flash_mla import CSATNDPlan, csa_tnd_plan
@@ -80,6 +81,7 @@ def validate_fused_kl_inputs(
 
 
 @lru_cache(maxsize=128)
+@_disable_current_modes()
 def _kl_metadata(
         device: torch.device, batch: int, length: int, heads: int, dim: int,
         key_length: int, topk: int, ratio: int, residual: int,
@@ -350,6 +352,7 @@ def _bsnd_sparse_lightning_indexer_kl_loss(
 
 @lru_cache(maxsize=128)
 @torch.inference_mode(False)
+@_disable_current_modes()
 def _tnd_kl_metadata(plan, device, heads, dim, ratio):
     """Cache KL metadata using the same Q/K partition as native selection."""
     options = plan.indexer_options(device, ratio)

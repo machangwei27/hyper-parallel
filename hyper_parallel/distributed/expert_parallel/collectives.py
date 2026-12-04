@@ -69,7 +69,10 @@ def ep_split_sizes(counts: torch.Tensor, total: Optional[int] = None) -> list[in
         Concrete eager sizes or symbolic sizes evaluated by the captured graph.
     """
     if not _is_tracing_or_compiling():
-        return counts.tolist()
+        # Converting routing counts to Python is a host read, not a replayed
+        # activation op. Use the same boundary for native and shadow tensors.
+        with torch._C._DisableTorchDispatch():  # pylint: disable=protected-access
+            return counts.tolist()
     sizes = counts.cpu().tolist()
     for size in sizes:
         _check_is_size(size)

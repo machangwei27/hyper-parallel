@@ -20,6 +20,7 @@ import unittest
 from unittest.mock import patch
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from hyper_parallel.auto_parallel.hyper_offload.execution.warmup import WarmupExecutor
 from hyper_parallel.auto_parallel.hyper_offload.execution.warmup.tracker import ActivationTracker
@@ -62,6 +63,9 @@ class _FakeResidencyManager:
         self._resident[sid] = tensor.untyped_storage().size()
         return buf
 
+    def record_access(self, storage_ids: set[int]) -> None:
+        """CPU fake has no asynchronous device kernels."""
+
     def clear_runtime(self) -> None:
         self._resident.clear()
         self.calls.clear()
@@ -103,6 +107,54 @@ class TestWarmupExecutor(unittest.TestCase):
         self.assertEqual(self.manager.resident_bytes, 16)
         self.assertEqual(self.manager.calls, ["release_device(2)", "release_host(2)"])
         self.assertEqual(live.storage_id, 1)
+
+    def test_dead_retirement_is_claimed_before_reentrant_release(self) -> None:
+        """A backend callback must not retire the same dead SID twice."""
+        shadow = self.executor.make_shadow(9, torch.ones(4))
+        del shadow
+        original_release = self.manager.release_device
+        reentered = False
+
+        def release_with_reentry(sid):
+            nonlocal reentered
+            if not reentered:
+                reentered = True
+                self.executor._enforce_budget(set())  # pylint: disable=protected-access
+            original_release(sid)
+
+        with patch.object(self.manager, "release_device", side_effect=release_with_reentry):
+            self.executor._enforce_budget(set())  # pylint: disable=protected-access
+        self.assertTrue(reentered)
+        self.assertEqual(self.manager.calls, ["release_device(9)", "release_host(9)"])
+        self.assertNotIn(9, self.executor._alive_shadows)  # pylint: disable=protected-access
+
+    def test_lifecycle_bookkeeping_does_not_dispatch_internal_ops(self) -> None:
+        """Internal timing operations must not become nested training trace ops."""
+        seen = []
+
+        class ObserveMode(TorchDispatchMode):
+            """Observe any operation escaping the lifecycle guard."""
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                seen.append(func)
+                return func(*args, **(kwargs or {}))
+
+        def timer_start():
+            torch.ones(1)
+
+        def timer_stop():
+            torch.zeros(1)
+            return 0.0
+
+        self.executor._timer.start.side_effect = timer_start  # pylint: disable=protected-access
+        self.executor._timer.stop.side_effect = timer_stop  # pylint: disable=protected-access
+        value = torch.ones(2)
+        with ObserveMode():
+            self.executor.on_op_begin(torch.neg, (value,), {})
+            self.executor.on_op_end(value)
+        self.assertEqual(seen, [])
+        self.assertEqual(len(self.executor._ops), 1)  # pylint: disable=protected-access
+        self.assertEqual(self.executor.op_idx, 0)
 
     def test_raw_input_protects_a_dead_shadow_storage(self) -> None:
         """A raw view in the current operator still protects its tracked storage."""

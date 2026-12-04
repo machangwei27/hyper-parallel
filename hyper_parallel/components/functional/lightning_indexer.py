@@ -20,6 +20,7 @@ from functools import lru_cache
 from typing import Any, Callable
 
 import torch
+from torch.utils._python_dispatch import _disable_current_modes
 
 from hyper_parallel.components.functional.sparse_flash_mla import csa_tnd_plan
 
@@ -99,6 +100,7 @@ def _load_indexer_metadata_op() -> Callable[..., Any]:
 
 
 @lru_cache(maxsize=16)
+@_disable_current_modes()
 def _uses_indexer_metadata(device: torch.device) -> bool:
     """Omit unused LI scheduling metadata on the verified 910B path.
 
@@ -111,6 +113,7 @@ def _uses_indexer_metadata(device: torch.device) -> bool:
 
 @lru_cache(maxsize=128)
 @torch.inference_mode(False)
+@_disable_current_modes()
 def _bsnd_indexer_metadata(device, batch, length, heads, dim, key_length, topk, ratio, residual):
     """Reuse shape-only BSND metadata without caching inference-mode tensors."""
     residue = torch.full((batch,), residual, device=device, dtype=torch.int32)
@@ -172,6 +175,7 @@ def _bsnd_lightning_indexer(
 
 @lru_cache(maxsize=128)
 @torch.inference_mode(False)
+@_disable_current_modes()
 def _tnd_indexer_metadata(plan, device, heads, dim, topk, ratio):
     """Cache native selection metadata for the complete packed document partition."""
     options = plan.indexer_options(device, ratio)

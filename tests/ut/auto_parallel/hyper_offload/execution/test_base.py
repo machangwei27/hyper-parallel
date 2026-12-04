@@ -50,6 +50,9 @@ class _FakeResidencyManager:
         self._residency[sid] = buf
         return buf
 
+    def record_access(self, storage_ids: set[int]) -> None:
+        """CPU fake has no queued device work to fence."""
+
     def clear_runtime(self) -> None:
         self._residency.clear()
 
